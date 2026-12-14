@@ -167,8 +167,11 @@ Copy `settings.json.example` to `settings.json` and edit:
   dir wins, but an empty/unreadable persisted file falls back to the seed, and
   Twitch's `Invalid refresh token` is retried once with a different seed
   (`chooseRefreshToken` / `shouldRetryWithSeed`). The NixOS module hands a
-  `refreshTokenFile` seed over as `MULTICHAT_TWITCH_SEED_<broadcasterId>`
-  (`twitchSeedEnvVar`, mirrored in module.nix — keep the two in sync)
+  `refreshTokenFile` seed over as `MULTICHAT_TWITCH_SEED_<broadcasterId>`. The
+  name is derived twice, by `twitchSeedEnvVar` here and by `env_name` in
+  `twitch-seed.sh` (the seed step the unit's start script runs; module.nix no
+  longer derives it): keep the two in sync. The flake check `twitch-seed-script`
+  compares them
 - `youtube.apiKey` — YouTube Data API v3 key (get one at Google Cloud Console)
 - `youtube.channels` — list of `{handle, channelId, videoId}` objects; supply at
   least one field per entry
@@ -512,6 +515,12 @@ shell.nix    dev shell + runserver / runchecks / demoalerts / gcommit helper scr
 module.nix   the NixOS service module (portable — importable without the flake)
 ```
 
+One more file belongs to both `module.nix` and `build.nix` and is not Nix:
+`twitch-seed.sh`, the Twitch refresh-token seed step. The module's start script
+calls it (from the repository's file, never from `cfg.package`), and the package
+installs it unchanged with a launcher that puts coreutils on `PATH`
+(`libexec/multichat/twitch-seed`, `passthru.twitchSeed`).
+
 ## NixOS module
 
 `module.nix` (exposed as `nixosModules.default`). Minimal NixOS configuration:
@@ -561,6 +570,78 @@ without a VM. And restarts back off (`RestartSec=5s`, `RestartSteps=4`,
 there yet fails the start before the app runs, and should not log every 5s
 forever. systemd does not reset that counter after a healthy run, so the ceiling
 is deliberately low.
+
+The seeding is one script, `twitch-seed.sh`, and the start script only calls it:
+`twitch-seed.sh apply <seed-file> <state-directory> <broadcaster-id>` does the
+installing and prints `MULTICHAT_TWITCH_SEED_<id>=<token>` (nothing for a blank
+seed), which the start script exports. `env-name <broadcaster-id>` prints the
+name alone. Exit status 0 means the step ran, also with a state directory that
+could not be written; 1 means a file was written and could not be renamed, and
+ends the start; 2 means wrong arguments. Change the rules in that file and
+nowhere else, with a case in `tests/twitch_seed_test.sh`.
+`checks.x86_64-linux.twitch-seed-script` runs that test against the repository's
+file and against the launcher the package installs (with nothing on `PATH`),
+holds the two files byte for byte together, and compares the script's names with
+the app's. `checks.x86_64-linux.integrations` (the VM test) has one EventSub
+channel with its seed in a file, so the step also runs there under the unit's
+sandbox.
+
+## What the mailroom plugin relies on
+
+multichat also runs as a plugin of mailroom (`docs/mailroom-plugin.md` is the
+operator's page). The plugin is built in another repository, antlers
+(`flakes/mailroom-plugins/plugins/multichat.nix` and `catalogue.nix` there),
+from this repository's package as a pinned flake input. It does not run
+`bin/multichat`: it runs deno on the installed sources with flags of its own. A
+change here reaches the plugin when antlers moves its pin, and antlers' check
+`mailroom-plugin-multichat-contract` then starts the built plugin against it. A
+change to anything in this list is a change to the plugin. Make it with that in
+mind and say so in the pull request.
+
+- **The package's files:** `share/multichat/main.ts` with `src/*.ts` beside it
+  (it takes the settings file's path as its one argument), and `bin/multichat`.
+- **The `passthru` attributes of `build.nix`:** `deno`, `mainScript`,
+  `allowEnv`, `allowNet`, `twitchSeed`.
+- **The wrapper's `--allow-env=` text.** The plugin as it is today reads the
+  list out of `bin/multichat` (`grep -o -- '--allow-env=[^ ]*'`) and fails its
+  build when `PORT`, `HOST`, `STATE_DIRECTORY`, `YOUTUBE_API_KEY` or
+  `TWITCH_CLIENT_SECRET` is not in it. Keep the flag in that form, as one word,
+  until antlers reads `passthru.allowEnv`.
+- **The seed step:** `twitch-seed.sh` and its interface (above). The plugin as
+  it is today still carries a copy of the step, and antlers' contract check runs
+  that copy side by side with the start script `module.nix` renders (broadcaster
+  id 42, a stub package that records `MULTICHAT_TWITCH_SEED_42`), comparing the
+  token file, the `.seed` file and the exported value after every case. A change
+  to what the step leaves behind fails that check until antlers calls
+  `passthru.twitchSeed` instead.
+- **Environment variables.** `PORT` and `HOST` override the settings file, and
+  `STATE_DIRECTORY` names the state directory before any fallback. Secrets come
+  in through `YOUTUBE_API_KEY`, `TWITCH_CLIENT_SECRET`,
+  `MULTICHAT_CONTROL_TOKEN`, `MULTICHAT_CALLBACK_TOKEN`,
+  `MULTICHAT_EFFECTS_TOKEN`, `MULTICHAT_INTEGRATION_TOKEN_<NAME>` (the plugin
+  sets `…_CHAT_CARDS`) and `MULTICHAT_TWITCH_SEED_<id>`. The plugin removes
+  `TWITCH_CLIENT_ID`, `MULTICHAT_CONTROL_ACCESS`, `MULTICHAT_STATE_DIR` and
+  `XDG_STATE_HOME` from the environment so that its settings file decides. A new
+  variable that overrides a setting or carries a secret goes into `envNames` in
+  `build.nix`, and antlers has to set or remove it.
+- **Pages and routes.** The plugin's overlays are `/overlay?direction=down`
+  (`chat`), `/alerts` (`alerts`) and `/giveaway?overlay` (`giveaway`), its links
+  `/` and `/giveaway`. None of them may come to need a token: an overlay's URL
+  cannot carry one. mailroom's health check is `GET /api/status` from loopback,
+  and its stream events (`stream.started`, `stream.stopped`, `stream.state`) are
+  posted to `/api/live`.
+- **What antlers' test reads.** `GET /api/status` (`twitch.eventsub.state`, a
+  channel's `token`, `youtube.key.source`), `POST /api/giveaway` and
+  `POST /api/youtube-key` from loopback, the state files `twitch-refresh-<id>`,
+  `twitch-refresh-<id>.seed` and `giveaway-pool` (0600), that a key set with
+  `set-youtube-key` is used before `YOUTUBE_API_KEY`, and that SIGTERM ends the
+  server with status 0 or 143.
+
+`checks.x86_64-linux.package-interface` holds part of this list inside this
+repository: the attributes against the wrapper (with the grep the plugin uses),
+and a start from the attributes alone that checks `PORT`, `HOST`,
+`STATE_DIRECTORY`, the pages and the two names of the seed step. It is no
+replacement for antlers' own check, which runs the real entry point.
 
 ## Nix dev shell
 

@@ -31,6 +31,15 @@
         # out of the Nix store. It also exercises the routes the unit tests
         # never start a server for (the loopback-only go-live hint and status
         # report) and the state directory under the unit's real sandbox.
+        #
+        # It is also the one place where the Twitch refresh-token seed step
+        # (twitch-seed.sh) runs where it runs in production: called by the
+        # unit's start script, as the DynamicUser, under ProtectSystem=strict
+        # and the system-call filter, with the PATH NixOS gives the unit and the
+        # seed in a LoadCredential file. The EventSub channel "seeded" is there
+        # for that alone; the end of the test script looks at what the step
+        # left. (The twitch-seed checks below run every case of the step, but
+        # outside a unit.)
         integrations = pkgs.testers.runNixOSTest {
           name = "multichat-integrations";
           nodes.machine = { pkgs, ... }: {
@@ -45,6 +54,8 @@
             environment.etc."packsink-token".text = "outbound-secret";
             environment.etc."multichat-control-token".text = "control-secret";
             environment.etc."multichat-effects-token".text = "effects-secret";
+            environment.etc."multichat-twitch-secret".text = "twitch-secret";
+            environment.etc."multichat-refresh-seed".text = "refresh-seed-1\n";
 
             services.multichat = {
               enable = true;
@@ -56,6 +67,20 @@
               controlAccess = "lan";
               controlTokenFile = "/etc/multichat-control-token";
               twitch.channels = [ "demo" ];
+              # A channel whose seed refresh token is a file, so that the start
+              # script runs the seed step. It is not the giveaway's channel and
+              # not the channel-points channel, and Twitch is not reachable from
+              # the VM: nothing above the last block of the test script depends
+              # on it.
+              twitch.eventsub = {
+                clientId = "client-id";
+                clientSecretFile = "/etc/multichat-twitch-secret";
+                channels = [{
+                  login = "seeded";
+                  broadcasterId = "4242";
+                  refreshTokenFile = "/etc/multichat-refresh-seed";
+                }];
+              };
               giveaway = {
                 enable = true;
                 channel = "demo";
@@ -403,6 +428,70 @@
             # Every write went through a temp file; none is left behind.
             leftovers = machine.succeed(f"ls {state_dir}")
             assert ".tmp" not in leftovers, leftovers
+
+            # ---- the seed step under the unit's sandbox ----
+            # By now the unit has been started, restarted, stopped and started
+            # again, each time through a start script that calls twitch-seed.sh
+            # for the channel "seeded". The step ran as the unit's user with
+            # the unit's PATH: the seed is installed (0600, the file byte for
+            # byte), its hash is beside it, the app read it from there, and the
+            # app's process holds the variable the script named.
+            token = f"{state_dir}/twitch-refresh-4242"
+            seed_hash = machine.succeed(
+                "printf refresh-seed-1 | sha256sum | cut -d' ' -f1"
+            ).strip()
+
+            def eventsub_channel():
+                channels = json.loads(
+                    machine.succeed("multichat status --json -p 8080")
+                )["twitch"]["eventsub"]["channels"]
+                return channels[0] if channels else {}
+
+            def token_source():
+                # The app fills this in a moment after it starts to listen.
+                for _ in range(30):
+                    channel = eventsub_channel()
+                    if channel.get("tokenSource"):
+                        return channel["tokenSource"]
+                    machine.sleep(1)
+                raise Exception("the app never reported where its token is from")
+
+            def handed_over():
+                pid = machine.succeed(
+                    "systemctl show -p MainPID --value multichat.service"
+                ).strip()
+                return machine.succeed(
+                    f"tr '\\0' '\\n' < /proc/{pid}/environ "
+                    "| grep '^MULTICHAT_TWITCH_SEED_' || true"
+                ).strip()
+
+            assert machine.succeed(f"cat {token}") == "refresh-seed-1\n"
+            assert machine.succeed(f"stat -c %a {token} {token}.seed").split() == ["600", "600"]
+            assert machine.succeed(f"cat {token}.seed").strip() == seed_hash
+            assert eventsub_channel()["broadcasterId"] == "4242"
+            assert token_source() == "persisted"
+            assert handed_over() == "MULTICHAT_TWITCH_SEED_4242=refresh-seed-1"
+
+            # The app rotated the token: at the next start the unchanged seed
+            # leaves it alone.
+            machine.succeed(f"echo rotated-1 > {token}")
+            machine.succeed("systemctl restart multichat.service")
+            machine.wait_for_open_port(8080)
+            assert machine.succeed(f"cat {token}") == "rotated-1\n"
+            assert token_source() == "persisted"
+
+            # A power cut left the token file empty: seeded again.
+            machine.succeed("systemctl stop multichat.service")
+            machine.succeed(f": > {token}")
+            machine.succeed("systemctl start multichat.service")
+            machine.wait_for_open_port(8080)
+            assert machine.succeed(f"cat {token}") == "refresh-seed-1\n"
+            assert handed_over() == "MULTICHAT_TWITCH_SEED_4242=refresh-seed-1"
+            assert ".new" not in machine.succeed(f"ls {state_dir}")
+            # The step writes to stderr only when it could not write a file.
+            assert "twitch-seed:" not in machine.succeed(
+                "journalctl -u multichat.service --no-pager"
+            ), "the seed step could not write into the state directory"
           '';
         };
 
@@ -414,6 +503,12 @@
         # cut, a replaced seed, the first start of this logic over an existing
         # token, the same token saved again with other whitespace, and a blank
         # seed. No VM, so it also runs without KVM.
+        #
+        # The shell in question is twitch-seed.sh now, which the start script
+        # calls for each channel. The cases below are the ones written for the
+        # shell that used to be inline in module.nix, as they were; what was
+        # added with the script follows them and is marked. twitch-seed-script,
+        # the next check, runs the script by itself.
         twitch-seed =
           let
             # Records what the app would be handed as its seed fallback.
@@ -442,6 +537,36 @@
               ];
             };
             start = machine.config.systemd.services.multichat.serviceConfig.ExecStart;
+
+            # Added with twitch-seed.sh: the same unit for a channel whose id is
+            # not all digits (the vector of tests/twitchauth_test.ts), so that
+            # the id the module hands to the script, the two file names and the
+            # variable's name are seen to agree for more than "42".
+            oddStub = pkgs.writeShellScriptBin "multichat" ''
+              printenv MULTICHAT_TWITCH_SEED_a_b_c > "$STATE_DIRECTORY/exported-odd" || true
+            '';
+            oddMachine = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                (import ./module.nix)
+                {
+                  services.multichat = {
+                    enable = true;
+                    package = oddStub;
+                    twitch.eventsub = {
+                      clientId = "client-id";
+                      clientSecretFile = "/unused/client-secret";
+                      channels = [{
+                        login = "demo";
+                        broadcasterId = "a-b..c";
+                        refreshTokenFile = "/unused/refresh-token";
+                      }];
+                    };
+                  };
+                }
+              ];
+            };
+            oddStart = oddMachine.config.systemd.services.multichat.serviceConfig.ExecStart;
           in
           pkgs.runCommand "multichat-twitch-seed" { } ''
             export CREDENTIALS_DIRECTORY=$PWD/credentials STATE_DIRECTORY=$PWD/state
@@ -524,6 +649,266 @@
 
             # Nothing half-written is left beside the token.
             [ "$(ls "$STATE_DIRECTORY" | sort | tr '\n' ' ')" = "exported twitch-refresh-42 twitch-refresh-42.seed " ]
+
+            # ---- added with twitch-seed.sh ----
+
+            # The start script holds no copy of the step: it calls the
+            # repository's twitch-seed.sh, whatever package it execs.
+            grep -q -- '-twitch-seed.sh apply ' ${start}
+            if grep -q -e sha256sum -e 'install -m' ${start}; then
+              echo "FAIL: the start script carries seed logic of its own" >&2
+              exit 1
+            fi
+
+            # The hash is the SHA-256 of the token without its white space,
+            # and as private as the token whatever the caller's umask is (this
+            # build's is 022; the unit's is 077).
+            [ "$(cat "$state.seed")" = "$(printf 'SEED-4' | sha256sum | cut -d' ' -f1)" ]
+            [ "$(stat -c %a "$state.seed")" = 600 ]
+
+            # A token that is installed is the seed file byte for byte.
+            : > "$state"
+            printf 'SEED-5\n' > "$seed"
+            ${start}
+            cmp "$seed" "$state"
+
+            # A channel whose id is not all digits: its files are named by
+            # the id as it is, its variable by the id with every run of other
+            # characters as one "_", and channel 42 is left alone.
+            echo ODD-1 > "$CREDENTIALS_DIRECTORY/twitch-refresh-a-b..c"
+            ${oddStart}
+            holds "$STATE_DIRECTORY/twitch-refresh-a-b..c" ODD-1 "a second id"
+            [ -s "$STATE_DIRECTORY/twitch-refresh-a-b..c.seed" ]
+            holds "$STATE_DIRECTORY/exported-odd" ODD-1 "a second id, handed to the app"
+            holds "$state" SEED-5 "a second id leaves the first alone"
+            [ "$(ls "$STATE_DIRECTORY" | sort | tr '\n' ' ')" = "exported exported-odd twitch-refresh-42 twitch-refresh-42.seed twitch-refresh-a-b..c twitch-refresh-a-b..c.seed " ]
+            touch $out
+          '';
+
+        # twitch-seed.sh by itself: no unit, no systemd, no multichat beside
+        # it. Four things are held here.
+        #   - The file the package installs is the repository's file, byte for
+        #     byte, and the launcher in libexec runs that copy. So the unit
+        #     (which takes the file from the repository) and a launcher outside
+        #     the module (which takes it from the package) run the same step.
+        #   - shellcheck passes on the script and on its test.
+        #   - tests/twitch_seed_test.sh passes twice: against the repository's
+        #     file run the way module.nix runs it, and against the installed
+        #     launcher with NOTHING on PATH, which is what "runs outside a
+        #     NixOS unit" means for a caller that has set no PATH.
+        #   - The script and the app name things alike. The variable's name is
+        #     derived in two places (twitchSeedEnvVar in src/twitchauth.ts, and
+        #     env_name in the script) and the token file's name in two
+        #     (twitchTokenStatePath in src/control.ts, and the script). deno
+        #     prints what the app's own code gives for each id below, and the
+        #     test compares the script with it. If they ever differ, the app
+        #     never sees the seed, or never reads the token that was installed.
+        twitch-seed-script =
+          let
+            package = self.packages.${system}.default;
+            ids = [
+              "42"
+              "1477084215"
+              "a-b..c"
+              "A.b-C"
+              "--x--"
+              "abc_def"
+              "a b"
+              "9.9"
+              ".."
+              "ü"
+              "日本"
+              ""
+              "x/y"
+            ];
+          in
+          pkgs.runCommand "multichat-twitch-seed-script"
+            {
+              nativeBuildInputs = [ pkgs.deno pkgs.shellcheck-minimal ];
+              ids = builtins.toJSON ids;
+            } ''
+            fail() { echo "FAIL: $*" >&2; exit 1; }
+            script=${./twitch-seed.sh}
+            cases=${./tests/twitch_seed_test.sh}
+            installed=${package}/share/multichat/twitch-seed.sh
+            launcher=${package.twitchSeed}
+
+            cmp "$script" "$installed" \
+              || fail "the package installs another twitch-seed.sh than the repository's"
+            [ "$launcher" = ${package}/libexec/multichat/twitch-seed ] && [ -x "$launcher" ] \
+              || fail "passthru.twitchSeed ($launcher) is not the launcher the package installs"
+            grep -qF -- "$installed" "$launcher" \
+              || fail "the launcher does not run the installed twitch-seed.sh"
+
+            shellcheck --shell=bash "$script" "$cases"
+
+            # What the app's own code gives for each id: the variable, and the
+            # token file's name (nothing for an id the app keeps no file for).
+            export HOME=$TMPDIR/home DENO_DIR=$TMPDIR/deno DENO_NO_UPDATE_CHECK=1
+            mkdir -p "$HOME" "$DENO_DIR"
+            (cd ${./src} && deno eval --no-config --no-lock --no-remote '
+              import { twitchSeedEnvVar } from "./twitchauth.ts";
+              import { twitchTokenStatePath } from "./control.ts";
+              for (const id of JSON.parse(Deno.env.get("ids"))) {
+                const path = twitchTokenStatePath("/S", id) ?? "/S/";
+                console.log([id, twitchSeedEnvVar(id), path.slice(3)].join("\x1f"));
+              }
+            ') > vectors
+            [ "$(wc -l < vectors)" = ${toString (builtins.length ids)} ] \
+              || fail "deno did not print a line for every id"
+
+            TWITCH_SEED_VECTORS=$PWD/vectors bash "$cases" ${pkgs.runtimeShell} "$script"
+            TWITCH_SEED_VECTORS=$PWD/vectors bash "$cases" --bare-path "$launcher"
+
+            # The file without the launcher, where coreutils is not on PATH:
+            # it says what is missing and writes nothing. (This is the case
+            # the launcher exists for.)
+            mkdir empty-path state
+            echo SEED-1 > seed
+            status=0
+            PATH=$PWD/empty-path ${pkgs.runtimeShell} "$script" apply seed state 42 > out 2> err || status=$?
+            [ "$status" = 1 ] || fail "without coreutils the script ended with status $status, not 1"
+            grep -q 'is not on PATH (apply needs coreutils)' err \
+              || fail "without coreutils the script does not say what is missing: $(cat err)"
+            [ ! -s out ] && [ -z "$(ls state)" ] || fail "without coreutils the script printed or wrote something"
+            echo "ok   the installed file is the repository's, and without coreutils it says what is missing"
+            touch $out
+          '';
+
+        # What a launcher that is not bin/multichat relies on (antlers' mailroom
+        # plugin is one: CLAUDE.md, "What the mailroom plugin relies on"). Two
+        # halves.
+        #   - The passthru attributes of build.nix say what the wrapper holds:
+        #     the --allow-env and --allow-net lists, the deno, the entry
+        #     script. The two greps are how antlers' plugin reads the lists
+        #     from the wrapper's text until it has moved to the attributes, so
+        #     a wrapper that stops carrying them in that form fails here first.
+        #   - multichat started from the attributes alone, the way such a
+        #     launcher starts it: deno on mainScript with flags of its own, a
+        #     state directory of its own in STATE_DIRECTORY, PORT and HOST over
+        #     a settings file that says otherwise, the seed step through
+        #     twitchSeed. The app must report the token the script installed as
+        #     "persisted" (the script wrote the file the app reads) and, with
+        #     that file gone, as "seed" (the script named the variable the app
+        #     reads); the pages a plugin's overlays point at must answer; state
+        #     must land in the directory it was given.
+        # Loopback only. Twitch and YouTube are not reachable from the build:
+        # the app retries in the background, and nothing here waits for them.
+        package-interface =
+          let
+            package = self.packages.${system}.default;
+          in
+          pkgs.runCommand "multichat-package-interface"
+            {
+              nativeBuildInputs = [ pkgs.curl pkgs.jq ];
+              allowEnv = pkgs.lib.concatStringsSep "," package.allowEnv;
+              allowNet = pkgs.lib.concatStringsSep "," package.allowNet;
+            } ''
+            fail() { echo "FAIL: $*" >&2; exit 1; }
+            wrapper=${package}/bin/multichat
+            deno=${package.deno}/bin/deno
+            main=${package.mainScript}
+            seed=${package.twitchSeed}
+
+            # ---- the attributes against the wrapper ----
+            [ "$(grep -o -- '--allow-env=[^ ]*' "$wrapper" | head -n 1)" = "--allow-env=$allowEnv" ] \
+              || fail "passthru.allowEnv is not the wrapper's --allow-env list"
+            [ "$(grep -o -- '--allow-net=[^ ]*' "$wrapper" | head -n 1)" = "--allow-net=$allowNet" ] \
+              || fail "passthru.allowNet is not the wrapper's --allow-net list"
+            for name in PORT HOST STATE_DIRECTORY YOUTUBE_API_KEY TWITCH_CLIENT_SECRET \
+              MULTICHAT_CONTROL_TOKEN MULTICHAT_CALLBACK_TOKEN MULTICHAT_EFFECTS_TOKEN \
+              'MULTICHAT_INTEGRATION_TOKEN_*' 'MULTICHAT_TWITCH_SEED_*'; do
+              case ",$allowEnv," in
+                *",$name,"*) ;;
+                *) fail "allowEnv no longer holds $name, which a launcher sets" ;;
+              esac
+            done
+            grep -qF -- "$deno" "$wrapper" || fail "passthru.deno is not the deno the wrapper runs"
+            [ "$main" = ${package}/share/multichat/main.ts ] && [ -f "$main" ] \
+              || fail "passthru.mainScript ($main) is not the installed main.ts"
+            grep -qF -- " $main" "$wrapper" || fail "passthru.mainScript is not the script the wrapper runs"
+            [ -x "$seed" ] || fail "passthru.twitchSeed ($seed) is not an executable file"
+            echo "ok   the passthru attributes are what the wrapper holds"
+
+            # ---- a start from the attributes alone ----
+            export HOME=$TMPDIR/home DENO_DIR=$TMPDIR/deno DENO_NO_UPDATE_CHECK=1
+            mkdir -p "$HOME" "$DENO_DIR" state
+            port="$("$deno" eval 'const l = Deno.listen({ hostname: "127.0.0.1", port: 0 }); console.log(l.addr.port); l.close();')"
+            base=http://127.0.0.1:$port
+            # Host and port in the file are wrong on purpose: PORT and HOST win.
+            jq -n '{
+              server: {host: "192.0.2.1", port: 1},
+              twitch: {channels: [], eventsub: {clientId: "client-id", channels: [{login: "demo", broadcasterId: "42"}]}},
+              youtube: {channels: [{channelId: "UCinterfacecheck"}]}
+            }' > settings.json
+            echo SEED-1 > seed-file
+
+            pid=
+            # start [drop]: the seed step, then the server. With "drop" the
+            # token file is removed between the two, so the variable is the
+            # only place the app can have the seed from.
+            start() {
+              local line
+              line="$("$seed" apply "$PWD/seed-file" "$PWD/state" 42)"
+              [ "$line" = MULTICHAT_TWITCH_SEED_42=SEED-1 ] || fail "the seed step printed something else than the line to export"
+              if [ "''${1:-}" = drop ]; then rm state/twitch-refresh-42; fi
+              (
+                export "$line"
+                export PORT="$port" HOST=127.0.0.1 STATE_DIRECTORY="$PWD/state" TWITCH_CLIENT_SECRET=client-secret
+                exec "$deno" run --no-remote --no-prompt --no-config --no-lock \
+                  --allow-net --allow-read "--allow-write=$PWD/state" "--allow-env=$allowEnv" \
+                  "$main" settings.json
+              ) > log 2>&1 &
+              pid=$!
+              for _ in $(seq 1 300); do
+                if curl --silent --fail --output status.json "$base/api/status"; then return 0; fi
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.2
+              done
+              cat log >&2
+              fail "the server did not answer $base/api/status"
+            }
+            stop() {
+              kill "$pid"
+              wait "$pid" || true
+            }
+            # status <jq arguments>: what /api/status says, asked again for up to
+            # 10 s. The app fills in a channel's token a moment after it starts
+            # to listen.
+            status() {
+              for _ in $(seq 1 50); do
+                curl --silent --fail --output status.json "$base/api/status" || true
+                if jq -e "$@" status.json > /dev/null 2>&1; then return 0; fi
+                sleep 0.2
+              done
+              cat status.json >&2
+              fail "/api/status is not as expected: $*"
+            }
+
+            start
+            status --arg version ${package.version} '.version == $version'
+            status '.twitch.eventsub.state == "on"
+              and (.twitch.eventsub.channels[0] | .broadcasterId == "42" and .tokenSource == "persisted")'
+            curl --silent --dump-header headers --output /dev/null "$base/api/status"
+            grep -qi '^x-multichat:' headers || fail "/api/status carries no X-Multichat header"
+            # The pages a plugin's overlays and links point at, with no token.
+            for path in / '/overlay?direction=down' /alerts '/giveaway?overlay' /giveaway; do
+              code="$(curl --silent --output /dev/null --write-out '%{http_code}' "$base$path")"
+              [ "$code" = 200 ] || fail "GET $path answered $code"
+            done
+            # State lands in the directory the launcher named, private.
+            curl --silent --fail --output /dev/null -X POST --data 'interface-check-key' "$base/api/youtube-key" \
+              || fail "POST /api/youtube-key failed"
+            [ "$(cat state/youtube-api-key)" = interface-check-key ] || fail "the key was not written into STATE_DIRECTORY"
+            [ "$(stat -c %a state/youtube-api-key)" = 600 ] || fail "the key file is not 0600"
+            stop
+            echo "ok   started from the attributes: the token the seed step installed is the one the app reads, the pages answer, state is written"
+
+            start drop
+            status '.twitch.eventsub.channels[0].tokenSource == "seed"'
+            status '.youtube.key.source == "persisted"'
+            stop
+            echo "ok   without the token file the app starts from the variable the seed step named"
             touch $out
           '';
       };

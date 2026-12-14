@@ -86,6 +86,11 @@ The module is also importable without the flake —
 `imports = [ (import ./module.nix) ];` — and the package builds standalone from
 `build.nix`.
 
+multichat can also run as a plugin of
+[mailroom](https://github.com/CalamooseLabs/mailroom), installed and configured
+on its dashboard, without this module. That way of running it, and what differs
+from the module, is in [Running as a mailroom plugin](mailroom-plugin.md).
+
 ## Running the draw from another machine
 
 The `/giveaway` page is a display surface and a control panel at once. Anyone
@@ -209,10 +214,10 @@ went live".
 | `giveaway.milestoneDraws`                         | int                                                                                                            | `1`                       | Draw credits armed per milestone, e.g. `10`                                                                                                                                                |
 | `giveaway.messages`                               | `attrs of string`                                                                                              | `{}`                      | Optional reply templates incl. `enteredPool`/`milestone`; placeholders `{user}`/`{number}`/…                                                                                               |
 | `giveaway.timezone`                               | string                                                                                                         | `"America/Denver"`        | IANA zone the compiled report renders turn times in (DST-aware — not a fixed `MST`)                                                                                                        |
-| `giveaway.terms.enable`                           | bool                                                                                                           | `false`                   | Gate entry on accepting the terms; needs `replies` (the prompt is a chat reply)                                                                                                            |
-| `giveaway.terms.command`                          | string                                                                                                         | `"accept"`                | Accept command word after `prefix`, giving `!accept`                                                                                                                                       |
-| `giveaway.terms.version`                          | string                                                                                                         | `"1"`                     | Bump to invalidate every acceptance on file                                                                                                                                                |
-| `giveaway.terms.url`                              | string                                                                                                         | `""`                      | Where the full T&C is published — multichat does **not** host it                                                                                                                           |
+| `giveaway.terms.enable`                           | bool                                                                                                           | `false`                   | A terms command that replies with a link to `terms.url`; gates nothing, needs `replies`                                                                                                    |
+| `giveaway.terms.command`                          | string                                                                                                         | `"terms"`                 | Terms command word after `prefix`, giving `!terms`                                                                                                                                         |
+| `giveaway.terms.version`                          | string                                                                                                         | `"1"`                     | Kept for config compatibility; affects nothing                                                                                                                                             |
+| `giveaway.terms.url`                              | string                                                                                                         | `""`                      | Where the full terms are published, put into the reply as `{terms}`; multichat does not host it                                                                                            |
 | `giveaway.disposition.enable`                     | bool                                                                                                           | `false`                   | Let the winner pick their pull's fate in chat                                                                                                                                              |
 | `giveaway.disposition.{mail,donate,destroy,pass}` | string                                                                                                         | the same word             | The chat words for each choice; `pass` also advances the draw                                                                                                                              |
 | `integrations.callbackToken`                      | string                                                                                                         | `""`                      | Callback bearer inline (Nix store — prefer `callbackTokenFile`)                                                                                                                            |
@@ -295,6 +300,40 @@ token turns out unreadable or Twitch rejects it (see
 Obtain the token and id with `multichat login` (see
 [Configuration](configuration.md#twitch-eventsub-alerts)). Inline `clientSecret`
 / `refreshToken` each emit a build-time warning.
+
+#### The seed step is one script
+
+The step the table describes is not shell inside the module. It is the file
+`twitch-seed.sh` at the root of the repository, and the unit's start script
+calls it once for each channel that has a `refreshTokenFile`:
+
+```bash
+twitch-seed.sh apply <seed-file> <state-directory> <broadcaster-id>
+```
+
+`apply` installs the seed by the rules above and prints one line,
+`MULTICHAT_TWITCH_SEED_<broadcasterId>=<token>`, which the start script exports.
+For a blank seed it prints nothing. `twitch-seed.sh env-name <broadcaster-id>`
+prints the variable's name alone. The exit status is `0` when the step ran (also
+when the state directory could not be written: the seed is then handed over
+without a persisted copy), `1` when a file was written and could not be renamed
+into place, which ends the unit's start, and `2` for wrong arguments. The header
+of the file is the full reference.
+
+The module takes the script from the repository, not from `package`, so a
+`package` override does not change the step. The package installs the same file
+for anything else that starts multichat with a seed in a file:
+
+| Path in the package              | What it is                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------ |
+| `share/multichat/twitch-seed.sh` | the repository's file, byte for byte                                           |
+| `libexec/multichat/twitch-seed`  | runs that file with coreutils on `PATH`, so it works where no unit has set one |
+
+`passthru.twitchSeed` of the package is the path of the second. It is there for
+a launcher outside the module, and the mailroom plugin is the one it was made
+for (see [Running as a mailroom plugin](mailroom-plugin.md)). The package's
+other attributes for such a launcher are listed in
+[Architecture](development/architecture.md#what-the-package-installs).
 
 **Persistence across rebuilds.** `StateDirectory` (`/var/lib/multichat`) lives
 outside the Nix store, so the rotated refresh token survives
@@ -502,12 +541,12 @@ file and its `.seed` marker for the re-login. The subscribers-without-a-giveaway
 warning now also says that channel-point redemptions don't ride the integration
 bus.
 
-The terms gate warns in two more cases: with `replies` off (the "you must accept
-first" prompt is a chat reply, so entrants would be refused in silence), and
-with neither `terms.url` nor a custom `messages.termsRequired` (the built-in
-prompt renders an empty `()` where the link belongs). `terms` and `disposition`
-are emitted into `settings.json` only when enabled — the app reads a present
-block as "configured on purpose", so a disabled one is never written.
+The terms command warns in two more cases: with `replies` off (its answer is a
+chat reply, so the command does nothing), and with neither `terms.url` nor a
+custom `messages.terms` (the built-in reply says "see the panel" where the link
+belongs). The command is informational: it gates no entry. `terms` and
+`disposition` are emitted into `settings.json` only when enabled — the app reads
+a present block as "configured on purpose", so a disabled one is never written.
 
 ## Security hardening
 

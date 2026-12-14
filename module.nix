@@ -55,13 +55,20 @@ let
     (ch: ch.refreshTokenFile != null && ch.broadcasterId != "")
     esCfg.channels;
 
-  # Env var the unit hands a channel's seed refresh token to the app in. Must
-  # mirror twitchSeedEnvVar() in src/twitchauth.ts exactly (every run of
-  # non-alphanumerics in the id becomes one "_"); if the two ever disagree the
-  # app never sees the seed and silently loses its fallback.
-  seedEnv = id: "MULTICHAT_TWITCH_SEED_"
-    + lib.concatStringsSep "_"
-      (builtins.filter builtins.isString (builtins.split "[^A-Za-z0-9]+" id));
+  # The Twitch refresh-token seed step of the start script: ./twitch-seed.sh,
+  # the one implementation of it (the file's header has the rules and the
+  # interface). It is taken from this repository's file and not from
+  # cfg.package, so the unit runs the step that belongs to this module whatever
+  # package it is handed; build.nix installs the same file for launchers that
+  # are not this unit. It is run through the unit's shell, because the file's
+  # own `#!/usr/bin/env bash` needs a /usr/bin/env, and the programs it calls
+  # (coreutils) are on the PATH NixOS gives every unit.
+  #
+  # The script also names the variable the seed is handed to the app in
+  # (MULTICHAT_TWITCH_SEED_<id>), by the rule of twitchSeedEnvVar() in
+  # src/twitchauth.ts. This module no longer derives that name itself: the
+  # flake check `twitch-seed-script` holds the script and the app together.
+  twitchSeed = "${pkgs.runtimeShell} ${./twitch-seed.sh}";
 
   # systemd LoadCredential entries for every file-based secret.
   loadCreds =
@@ -1159,36 +1166,16 @@ in
           export MULTICHAT_EFFECTS_TOKEN="$(cat "$CREDENTIALS_DIRECTORY/effects-token")"
         ''}
         ${lib.concatMapStringsSep "\n" (ch: ''
-          # The app persists the refresh token Twitch rotates to and prefers it,
-          # so the seed is installed only when there is no usable state file
-          # (missing, or left empty by a power cut) or when the seed itself was
-          # replaced since it was last seen — then re-running `multichat login`
-          # and updating the secret is all a re-login takes. "Seen" is the
-          # seed's hash, kept beside the token: a first start that finds a
-          # token but no hash only records it, and never overwrites a working
-          # rotated token. The hash is of the token, not of the file: the
-          # same token saved again with a trailing newline is not a
-          # replacement, and a blank seed — an empty file, or nothing but a
-          # newline, as a cleared secret is often written — is ignored
-          # altogether rather than installed over the token that works.
-          # Written via rename, so a power cut here can't leave half a token
-          # either.
-          seed="$CREDENTIALS_DIRECTORY/twitch-refresh-${ch.broadcasterId}"
-          state="$STATE_DIRECTORY/twitch-refresh-${ch.broadcasterId}"
-          tok="$(tr -d '[:space:]' 2>/dev/null < "$seed" || true)"
-          if [ -n "$tok" ]; then
-            want="$(printf '%s' "$tok" | sha256sum | cut -d' ' -f1)"
-            seen="$(cat "$state.seed" 2>/dev/null || true)"
-            if [ ! -s "$state" ] || { [ -n "$seen" ] && [ "$seen" != "$want" ]; }; then
-              install -m600 "$seed" "$state.new" && mv -f "$state.new" "$state"
-            fi
-            if [ "$seen" != "$want" ]; then
-              printf '%s\n' "$want" > "$state.seed.new" && mv -f "$state.seed.new" "$state.seed"
-            fi
-            # Also handed to the app: its fallback when the state file turns
-            # out unreadable, or Twitch rejects the persisted token.
-            export ${seedEnv ch.broadcasterId}="$tok"
-          fi
+          # The seed step (twitch-seed.sh): the app persists the refresh token
+          # Twitch rotates to and prefers it, so the seed is installed only
+          # when there is no usable state file, or when the seed itself was
+          # replaced since it was last seen. What the script prints is the
+          # app's fallback, MULTICHAT_TWITCH_SEED_<id>=<token>, or nothing for
+          # a blank seed. A status other than 0 ends the start here (the
+          # shell runs with -e): a token that was written and could not be
+          # renamed into place has always done so.
+          seed="$(${twitchSeed} apply "$CREDENTIALS_DIRECTORY"/${lib.escapeShellArg "twitch-refresh-${ch.broadcasterId}"} "$STATE_DIRECTORY" ${lib.escapeShellArg ch.broadcasterId})"
+          if [ -n "$seed" ]; then export "$seed"; fi
         '') esTokenFiles}
         exec ${cfg.package}/bin/multichat ${settingsFile}
       '';

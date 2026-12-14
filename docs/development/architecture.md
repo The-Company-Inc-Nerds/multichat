@@ -88,11 +88,14 @@ refresh token, which is persisted (rotated-token-first, atomically) to the state
 directory. The configured seed stays the fallback: a persisted file that is
 empty or unreadable starts from the seed (`chooseRefreshToken`), and an
 `Invalid refresh token` answer is retried once with a different seed
-(`shouldRetryWithSeed`). `twitchauth.ts` holds the pure request builders /
-response parsers. EventSub does not touch the sidebar status (IRC owns the
-Twitch dot); its token, session and subscription state are reported by
-`GET /api/status` instead (`applySessionEvent` folds the socket's `onSession`
-events into it).
+(`shouldRetryWithSeed`). A seed that is kept in a file never passes through
+`settings.json`: before the app starts, `twitch-seed.sh` installs it as the
+persisted token where its rules say so and hands it over in
+`MULTICHAT_TWITCH_SEED_<broadcasterId>` (see [The seed step](#the-seed-step)).
+`twitchauth.ts` holds the pure request builders / response parsers. EventSub
+does not touch the sidebar status (IRC owns the Twitch dot); its token, session
+and subscription state are reported by `GET /api/status` instead
+(`applySessionEvent` folds the socket's `onSession` events into it).
 
 ## YouTube client
 
@@ -248,3 +251,60 @@ Tuned for unattended multi-hour streams:
 | `build.nix`  | The package derivation (standalone-buildable)                                   |
 | `shell.nix`  | Dev shell + `runserver` / `runchecks` / `demoalerts` / `gcommit` helper scripts |
 | `module.nix` | The NixOS service module (portable; importable without the flake)               |
+
+One file beside them is not Nix: `twitch-seed.sh`, the Twitch refresh-token seed
+step. The unit's start script calls it and the package installs it (see
+[The seed step](#the-seed-step)).
+
+### What the package installs
+
+| Path                                  | What it is                                                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bin/multichat`                       | The wrapper: deno with the `--allow-net` / `--allow-write` / `--allow-env` flags, on `main.ts`. Also the CLI.                                                 |
+| `share/multichat/main.ts`, `src/*.ts` | The sources the wrapper runs                                                                                                                                  |
+| `share/multichat/deno.json`           | The repository's `deno.json`. deno finds it beside `main.ts`. It holds the development tasks and the compiler options, and a launcher may pass `--no-config`. |
+| `share/multichat/twitch-seed.sh`      | `twitch-seed.sh`, byte for byte                                                                                                                               |
+| `libexec/multichat/twitch-seed`       | Runs that file with coreutils on `PATH`                                                                                                                       |
+
+The wrapper's flags fit the NixOS unit: its `--allow-write` names
+`/var/lib/multichat`, and its `--allow-net` is a fixed list. Something that
+starts multichat elsewhere (the mailroom plugin runs it with a state directory
+mailroom chose) runs deno on `main.ts` with flags of its own. For that, the
+package carries what the wrapper holds as `passthru` attributes, so nobody has
+to read the wrapper's text:
+
+| Attribute    | What it is                                                                                    |
+| ------------ | --------------------------------------------------------------------------------------------- |
+| `deno`       | The deno package the wrapper runs                                                             |
+| `mainScript` | The path of `share/multichat/main.ts` in the package                                          |
+| `allowEnv`   | The wrapper's `--allow-env` names, as a list (a name ending in `*` is deno's prefix wildcard) |
+| `allowNet`   | The wrapper's `--allow-net` hosts, as a list (with `extraNetHosts`)                           |
+| `twitchSeed` | The path of `libexec/multichat/twitch-seed`                                                   |
+
+`checks.x86_64-linux.package-interface` compares each attribute with the wrapper
+and starts multichat from the attributes alone.
+
+### The seed step
+
+`twitch-seed.sh` is the one implementation of what happens to a seed refresh
+token that is kept in a file (`refreshTokenFile` under the module). Its header
+has the rules and the interface. In short:
+`twitch-seed.sh apply <seed-file> <state-directory> <broadcaster-id>` installs
+the seed as `twitch-refresh-<id>` when that file is missing or empty, or when
+the seed is another token than the one it saw last (a SHA-256 kept as
+`twitch-refresh-<id>.seed`), and prints `MULTICHAT_TWITCH_SEED_<id>=<token>` for
+the caller to export. A blank seed prints nothing and changes nothing.
+
+Two callers run it, and they must run the same file:
+
+- `module.nix` takes it from the repository (`./twitch-seed.sh`) and calls it in
+  the unit's start script, through the unit's shell. It does not take it from
+  `services.multichat.package`, so the step is the module's own whatever package
+  the unit runs.
+- A launcher outside the module takes `passthru.twitchSeed` from the package.
+
+Two names are derived both in the script and in the app, and must agree: the
+variable (`env_name` in the script, `twitchSeedEnvVar` in `src/twitchauth.ts`)
+and the token file (`twitch-refresh-<id>`, `twitchTokenStatePath` in
+`src/control.ts`). `checks.x86_64-linux.twitch-seed-script` has deno print what
+the app's code gives for a list of ids and compares the script with it.
