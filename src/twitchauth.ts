@@ -272,9 +272,12 @@ export function parseTokenResponse(json: unknown): TokenResult {
  * Env-var name carrying a channel's seed refresh token:
  * `MULTICHAT_TWITCH_SEED_<broadcasterId>`, every run of non-alphanumerics in
  * the id collapsed to one `_` (Twitch ids are digits, so normally verbatim).
- * The NixOS module exports the `refreshTokenFile` credential under this name —
- * settings.json carries "" for such a channel — and computes it by the same
- * rule, so the two must stay in sync.
+ * Whatever starts the app with a seed kept in a file exports the seed under
+ * this name (settings.json carries "" for such a channel). The NixOS module's
+ * unit does, and takes the name from `twitch-seed.sh`, the seed step it runs:
+ * `env_name` there derives it by the same rule, so the two must stay in sync.
+ * The flake check `twitch-seed-script` runs both over the same ids and fails
+ * when they differ.
  */
 export function twitchSeedEnvVar(broadcasterId: string): string {
   return `MULTICHAT_TWITCH_SEED_${

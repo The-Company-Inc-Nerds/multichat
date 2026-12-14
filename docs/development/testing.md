@@ -52,6 +52,15 @@ sandbox (the pool survives a restart; a torn pool file, and a file the service
 cannot read, are moved aside, not overwritten). Without KVM the VM falls back to
 software emulation and the check takes a few minutes instead of seconds.
 
+The VM's service also has one EventSub channel (`seeded`) whose seed refresh
+token is a `LoadCredential` file. It is there so that the unit's start script
+runs the seed step (`twitch-seed.sh`) where it runs in production: as the
+`DynamicUser`, under the sandbox, with the unit's `PATH`. The end of the test
+script checks what the step left (the token, its hash, the variable in the app's
+environment) and two of its rules across a restart (an unchanged seed leaves a
+rotated token alone; an emptied token file is seeded again). Twitch is not
+reachable from the VM, so nothing else depends on that channel.
+
 `checks.x86_64-linux.twitch-seed` needs no VM: it runs the start script the
 module really renders (with a stand-in for the binary it execs) through every
 case of the refresh-token seeding — first start, a rotated token left alone, a
@@ -61,6 +70,31 @@ whitespace, a blank seed (empty, or only a newline) — so the shell logic in
 `module.nix` can't regress unnoticed. `tests/giveaway_test.ts` covers the other
 half of the crash-safety work that lives in pure code (`GIVEAWAY_FILE_SHAPE`
 accepts every file an earlier version wrote, and rejects a torn one).
+
+That shell logic is the file `twitch-seed.sh` now, which the start script calls.
+The `twitch-seed` check still runs the rendered start script through the cases
+it had, and a few more for the script (the hash's content and mode, an id that
+is not all digits). Two more checks, also without a VM:
+
+- `checks.x86_64-linux.twitch-seed-script` runs the script by itself. It holds
+  that the file the package installs is the repository's file, runs shellcheck
+  on it, and runs `tests/twitch_seed_test.sh` twice: against the repository's
+  file the way the module runs it, and against the launcher the package installs
+  with nothing on `PATH`. It also has deno print the variable name and the token
+  file name the app's own code derives for a list of broadcaster ids, and
+  compares the script with them.
+- `checks.x86_64-linux.package-interface` holds what a launcher that is not
+  `bin/multichat` relies on (the mailroom plugin is one). It compares the
+  package's `passthru` attributes with the wrapper, then starts multichat from
+  the attributes alone on loopback: the token the seed step installed must be
+  reported as `persisted`, the seed in the variable alone as `seed`, the overlay
+  pages must answer, and state must land in the directory it was given.
+
+`tests/twitch_seed_test.sh` also runs by hand, without Nix:
+
+```bash
+bash tests/twitch_seed_test.sh bash twitch-seed.sh
+```
 
 ## Manual smoke test
 

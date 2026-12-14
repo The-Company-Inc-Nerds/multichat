@@ -667,7 +667,7 @@ overlay, see below).
 | `milestoneDraws` | number | Draw credits armed per milestone crossed. Default 1.                                                                                  |
 | `messages`       | object | Optional reply templates — see [Message templates](#giveaway-message-templates) below.                                                |
 | `timezone`       | string | IANA zone the compiled report renders turn times in. Default `"America/Denver"`.                                                      |
-| `terms`          | object | Optional terms-acceptance gate on entry — see below. Omit the block for no gate.                                                      |
+| `terms`          | object | Optional terms command that replies with a link to the terms; gates nothing. See below.                                               |
 | `disposition`    | object | Optional winner-turn commands for what happens to the pull — see below. Omit for none.                                                |
 
 **Why Twitch-only.** YouTube's API has no way to verify whether a viewer is
@@ -775,32 +775,28 @@ packs for random people from the pool"_:
   the log to a `.bak-<timestamp>` file (never deletes it) and zeroes the
   counters + entry numbers.
 
-### Terms gate
+### Terms command
 
 ```json
-"terms": { "required": true, "command": "accept", "version": "1", "url": "https://example.com/terms" }
+"terms": { "command": "terms", "url": "https://example.com/terms" }
 ```
 
-With the block present, `!enter` admits only entrants who have already typed the
-accept command (`prefix` + `terms.command`, so `!accept` by default); everyone
-else gets the `termsRequired` reply instead of an entry. Acceptances are
-persisted with the rest of the giveaway state. Bump `version` to invalidate
-every acceptance on file and make people accept again after the terms change.
+With the block present, a viewer who types the terms command (`prefix` +
+`terms.command`, so `!terms` by default) gets the `terms` reply, which carries
+`url` as `{terms}`. The command is informational: it gates no entry, `!enter`
+works the same with or without it, and nothing is recorded. `required` and
+`version` are still read so that older files load, and they change nothing.
 
-**multichat does not host a terms page.** `url` is only substituted into the
-`termsRequired` reply as `{terms}` — it has to point at a page you publish
-yourself. If you have no page yet, leave `url` empty and write the terms into
-the `termsRequired` message; the built-in prompt would otherwise render an empty
-`()` where the link belongs.
+**multichat does not host a terms page.** `url` has to point at a page you
+publish yourself. With `url` empty the built-in reply says "see the panel" where
+the link belongs; write the terms into the `terms` message instead if you have
+no page.
 
-The gate is only as visible as your chat replies. With `replies: false` an
-entrant who hasn't accepted is refused **in silence**, with nothing telling them
-the accept command exists — so keep replies on whenever the gate is, or announce
-the command another way.
+The reply is a chat reply, so with `replies: false` the command does nothing.
 
-Omitting the block entirely is what turns the gate off. A block that is present
-but sets `"required": false` is treated as "configured on purpose, then
-disabled"; the NixOS module never emits one.
+Omitting the block entirely is what turns the command off. A block that sets
+`"required": false` does not: the command still answers. The NixOS module writes
+the block only when `giveaway.terms.enable` is on.
 
 ### Winner dispositions
 
@@ -837,8 +833,7 @@ always the viewer's display name; the other placeholders are filled per key:
 | `notFollowing`   | `requireFollow` rejects a non-follower                           | —                                                                     |
 | `winner`         | a draw lands                                                     | `{number}`                                                            |
 | `milestone`      | a follower milestone is crossed                                  | `{count}` total new follows, `{milestone}` ordinal, `{draws}` credits |
-| `termsRequired`  | `!enter` from someone who hasn't accepted the terms              | `{accept}` the accept command, `{terms}` the T&C url                  |
-| `termsAccepted`  | a successful `!accept`                                           | `{enter}` the entry command                                           |
+| `terms`          | a viewer types the terms command                                 | `{terms}` the terms url                                               |
 | `mailed`         | the winner chooses `mail`                                        | `{cards}` count, `{value}` pack total                                 |
 | `donated`        | the winner chooses `donate`                                      | `{cards}`, `{value}`                                                  |
 | `destroyed`      | the winner chooses `destroy`                                     | `{cards}`, `{value}`                                                  |
@@ -918,7 +913,7 @@ two halves that together form a loop: multichat pushes giveaway-lifecycle events
 | `giveaway.turn.disposition` | the winner picks mail / donate / destroy / pass |
 | `giveaway.turn.end`         | the turn closes                                 |
 | `giveaway.entrant.added`    | an entrant is accepted into the pool            |
-| `giveaway.terms.accepted`   | an entrant accepts the T&Cs                     |
+| `giveaway.terms.accepted`   | never: kept in the list for old configs         |
 
 The `webhook` adapter POSTs `{event, ts, data}` for every subscribed event. The
 `chat-cards` adapter only maps events it has a call for — today that is

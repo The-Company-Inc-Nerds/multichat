@@ -99,5 +99,6 @@ and, for production secrets, the
 | [Chat Features](docs/features.md)                | Per-platform rendering: badges, emotes, events, alerts overlay, deletions, the channel panel             |
 | [HTTP & SSE API](docs/api.md)                    | The `/`, `/overlay`, `/alerts`, `/events` endpoints, the control endpoints, and the event/message shapes |
 | [NixOS Module](docs/nixos.md)                    | Module options and secrets management                                                                    |
+| [mailroom plugin](docs/mailroom-plugin.md)       | Running as a plugin of mailroom: the dialog's settings and secrets, what differs from the module         |
 | [Architecture](docs/development/architecture.md) | Module layout, data flow, design notes                                                                   |
 | [Testing](docs/development/testing.md)           | Running checks and tests, commit workflow                                                                |

@@ -3,6 +3,18 @@
 #   nix-build build.nix --arg pkgs 'import <nixpkgs> {}'
 # Also imported by flake.nix (packages.default) and module.nix (the package default).
 #
+# What it installs:
+#   bin/multichat                      the wrapper: deno with the permission flags below
+#   share/multichat/main.ts, src/*.ts  the sources the wrapper runs
+#   share/multichat/deno.json
+#   share/multichat/twitch-seed.sh     ./twitch-seed.sh, unchanged
+#   libexec/multichat/twitch-seed      runs that file with coreutils on PATH
+#
+# A launcher that is not the wrapper (antlers' mailroom plugin: it has a state
+# directory and hosts of its own, so it runs deno on main.ts with its own
+# flags) takes what it needs from `passthru` at the end of this file. Do not
+# make it read the wrapper's text for that.
+#
 # `extraNetHosts` widens the wrapper's --allow-net allow-list. The outbound
 # integration bus (settings.integrations.subscribers) and the channel-points
 # overlay (settings.channelPoints.overlayUrl) fetch configured URLs, and Deno
@@ -62,7 +74,7 @@ let
     in
     builtins.head (builtins.match ''export const VERSION = "([^"]+)";'' line);
 in
-pkgs.stdenv.mkDerivation {
+pkgs.stdenv.mkDerivation (finalAttrs: {
   pname = "multichat";
   inherit version;
   src = pkgs.lib.cleanSource ./.;
@@ -78,6 +90,43 @@ pkgs.stdenv.mkDerivation {
     cp src/*.ts $out/share/multichat/src/
     makeWrapper ${pkgs.deno}/bin/deno $out/bin/multichat \
       --add-flags "run --allow-net=${pkgs.lib.concatStringsSep "," netHosts} --allow-read --allow-write=/var/lib/multichat,/var/lib/private/multichat --allow-env=${pkgs.lib.concatStringsSep "," envNames} $out/share/multichat/main.ts"
+    # The Twitch refresh-token seed step (./twitch-seed.sh has the rules and
+    # the interface). The file is installed as it is, so that what runs here is
+    # byte for byte what module.nix runs from the repository, and a launcher
+    # beside it puts the programs the file needs (coreutils) on PATH, so that
+    # the step also runs where no NixOS unit has set a PATH. It is in libexec,
+    # not in bin: nothing an operator types. (Mode 0444 on purpose: the fixup
+    # phase rewrites the "#!" line of every executable file, and this one must
+    # stay as it is. The launcher names the shell itself.)
+    install -Dm0444 twitch-seed.sh $out/share/multichat/twitch-seed.sh
+    makeWrapper ${pkgs.runtimeShell} $out/libexec/multichat/twitch-seed \
+      --add-flags $out/share/multichat/twitch-seed.sh \
+      --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.coreutils ]}
     runHook postInstall
   '';
-}
+
+  # For a launcher that starts multichat without bin/multichat. Each of these
+  # is something the wrapper above also holds; here it is an attribute, so
+  # nobody has to parse the wrapper. The flake check `package-interface` holds
+  # the two together.
+  #
+  # The wrapper's own text stays as it is all the same: antlers' mailroom
+  # plugin, as it is today, reads the --allow-env list out of bin/multichat
+  # (`grep -o -- '--allow-env=[^ ]*'`). Keep that flag one word in that form
+  # until antlers reads `allowEnv` (CLAUDE.md, "What the mailroom plugin relies
+  # on").
+  passthru = {
+    # The deno the wrapper runs, and the script it runs with it.
+    inherit (pkgs) deno;
+    mainScript = "${finalAttrs.finalPackage}/share/multichat/main.ts";
+    # The wrapper's --allow-env and --allow-net lists, as lists. A name that
+    # ends in "*" is deno's prefix wildcard. Deno throws when the app reads a
+    # name that is not allowed, so a launcher passes allowEnv on whole.
+    allowEnv = envNames;
+    allowNet = netHosts;
+    # The seed step, ready to run: `${multichat.twitchSeed} apply <seed-file>
+    # <state-directory> <broadcaster-id>` prints the line to export, and
+    # `env-name <broadcaster-id>` the variable's name.
+    twitchSeed = "${finalAttrs.finalPackage}/libexec/multichat/twitch-seed";
+  };
+})
